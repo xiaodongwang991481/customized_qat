@@ -207,3 +207,26 @@ cython_debug/
 marimo/_static/
 marimo/_lsp/
 __marimo__/
+
+# Project-specific ignores
+# Downloaded datasets
+data/
+datasets/
+*.pth
+*.pt
+*.onnx
+*.pb
+
+# Model outputs
+outputs/
+checkpoints/
+results/
+
+# MNIST dataset files
+MNIST/
+FashionMNIST/
+CIFAR10/
+CIFAR100/
+
+# Jupyter notebook outputs
+*.ipynb_checkpoints

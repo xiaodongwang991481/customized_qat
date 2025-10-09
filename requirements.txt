@@ -1,0 +1,20 @@
+# Core dependencies
+torch>=2.0.0
+torchvision>=0.15.0
+numpy>=1.23.0
+tqdm>=4.65.0
+
+# Optional dependencies for development
+# Install with: pip install -e ".[dev]"
+# pytest>=7.0.0
+# pytest-cov>=3.0.0
+# black>=22.0.0
+# flake8>=4.0.0
+# mypy>=0.950
+
+# Optional dependencies for examples
+# Install with: pip install -e ".[examples]"
+# matplotlib>=3.5.0
+# tensorboard>=2.10.0
+# jupyter>=1.0.0
+# notebook>=6.4.0

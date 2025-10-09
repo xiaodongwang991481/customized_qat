@@ -1,0 +1,68 @@
+version: '3.8'
+
+services:
+  qat-dev:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: customized-qat:latest
+    container_name: customized-qat-dev
+    volumes:
+      # Mount source code for development
+      - .:/workspace
+      # Persist data and outputs
+      - qat-data:/workspace/data
+      - qat-outputs:/workspace/outputs
+    ports:
+      # Jupyter Notebook
+      - "8888:8888"
+      # TensorBoard
+      - "6006:6006"
+    environment:
+      - PYTHONUNBUFFERED=1
+    # Keep container running
+    stdin_open: true
+    tty: true
+    # Resource limits (adjust as needed)
+    deploy:
+      resources:
+        limits:
+          cpus: '4'
+          memory: 8G
+        reservations:
+          cpus: '2'
+          memory: 4G
+
+  # Optional: GPU-enabled service (requires NVIDIA Docker)
+  qat-gpu:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    image: customized-qat:latest
+    container_name: customized-qat-gpu
+    runtime: nvidia
+    volumes:
+      - .:/workspace
+      - qat-data:/workspace/data
+      - qat-outputs:/workspace/outputs
+    ports:
+      - "8889:8888"
+      - "6007:6006"
+    environment:
+      - PYTHONUNBUFFERED=1
+      - NVIDIA_VISIBLE_DEVICES=all
+    stdin_open: true
+    tty: true
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: 1
+              capabilities: [gpu]
+
+volumes:
+  qat-data:
+    driver: local
+  qat-outputs:
+    driver: local

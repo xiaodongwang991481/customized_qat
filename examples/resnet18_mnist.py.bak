@@ -1,0 +1,320 @@
+"""
+ResNet18 MNIST Example for Customized QAT
+
+This example demonstrates how to:
+1. Train a ResNet18 model on MNIST
+2. Apply quantization constraints
+3. Calibrate the model
+4. Perform QAT (Quantization Aware Training)
+5. Evaluate quantized vs. float model accuracy
+"""
+
+import torch
+import torch.nn as nn
+import torch.optim as optim
+from torch.utils.data import DataLoader
+from torchvision import datasets, transforms
+import argparse
+import os
+
+# Import customized_qat
+import sys
+sys.path.insert(0, os.path.join(os.path.dirname(__file__), '..'))
+
+from customized_qat import (
+    TensorConstraint,
+    ConvNodeConstraint,
+    AddNodeConstraint,
+    ModelConstraint,
+    QuantizationEngine,
+    calibrate_model,
+    qat_train,
+    evaluate_quantized_model,
+)
+
+
+class BasicBlock(nn.Module):
+    """Basic ResNet block for ResNet18."""
+    expansion = 1
+
+    def __init__(self, in_channels, out_channels, stride=1):
+        super(BasicBlock, self).__init__()
+        self.conv1 = nn.Conv2d(in_channels, out_channels, kernel_size=3,
+                               stride=stride, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(out_channels)
+        self.relu = nn.ReLU(inplace=True)
+        self.conv2 = nn.Conv2d(out_channels, out_channels, kernel_size=3,
+                               stride=1, padding=1, bias=False)
+        self.bn2 = nn.BatchNorm2d(out_channels)
+
+        self.shortcut = nn.Sequential()
+        if stride != 1 or in_channels != out_channels:
+            self.shortcut = nn.Sequential(
+                nn.Conv2d(in_channels, out_channels, kernel_size=1,
+                         stride=stride, bias=False),
+                nn.BatchNorm2d(out_channels)
+            )
+
+    def forward(self, x):
+        out = self.relu(self.bn1(self.conv1(x)))
+        out = self.bn2(self.conv2(out))
+        out += self.shortcut(x)
+        out = self.relu(out)
+        return out
+
+
+class ResNet18(nn.Module):
+    """ResNet18 for MNIST (28x28 images, 10 classes)."""
+
+    def __init__(self, num_classes=10):
+        super(ResNet18, self).__init__()
+        self.in_channels = 64
+
+        # MNIST is 28x28, so we use smaller initial conv
+        self.conv1 = nn.Conv2d(1, 64, kernel_size=3, stride=1, padding=1, bias=False)
+        self.bn1 = nn.BatchNorm2d(64)
+        self.relu = nn.ReLU(inplace=True)
+
+        # ResNet layers
+        self.layer1 = self._make_layer(64, 2, stride=1)
+        self.layer2 = self._make_layer(128, 2, stride=2)
+        self.layer3 = self._make_layer(256, 2, stride=2)
+        self.layer4 = self._make_layer(512, 2, stride=2)
+
+        self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
+        self.fc = nn.Linear(512, num_classes)
+
+    def _make_layer(self, out_channels, num_blocks, stride):
+        strides = [stride] + [1] * (num_blocks - 1)
+        layers = []
+        for stride in strides:
+            layers.append(BasicBlock(self.in_channels, out_channels, stride))
+            self.in_channels = out_channels
+        return nn.Sequential(*layers)
+
+    def forward(self, x):
+        x = self.relu(self.bn1(self.conv1(x)))
+        x = self.layer1(x)
+        x = self.layer2(x)
+        x = self.layer3(x)
+        x = self.layer4(x)
+        x = self.avgpool(x)
+        x = torch.flatten(x, 1)
+        x = self.fc(x)
+        return x
+
+
+def get_dataloaders(batch_size=128, data_dir='./data'):
+    """Create MNIST dataloaders."""
+    transform = transforms.Compose([
+        transforms.ToTensor(),
+        transforms.Normalize((0.1307,), (0.3081,))
+    ])
+
+    train_dataset = datasets.MNIST(data_dir, train=True, download=True, transform=transform)
+    test_dataset = datasets.MNIST(data_dir, train=False, transform=transform)
+
+    train_loader = DataLoader(train_dataset, batch_size=batch_size, shuffle=True, num_workers=2)
+    test_loader = DataLoader(test_dataset, batch_size=batch_size, shuffle=False, num_workers=2)
+
+    return train_loader, test_loader
+
+
+def train_float_model(model, train_loader, test_loader, epochs=10, device='cpu', lr=0.01):
+    """Train the float model."""
+    model.to(device)
+    criterion = nn.CrossEntropyLoss()
+    optimizer = optim.SGD(model.parameters(), lr=lr, momentum=0.9, weight_decay=5e-4)
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs)
+
+    print("Training float model...")
+    for epoch in range(epochs):
+        model.train()
+        train_loss = 0
+        correct = 0
+        total = 0
+
+        for batch_idx, (inputs, targets) in enumerate(train_loader):
+            inputs, targets = inputs.to(device), targets.to(device)
+
+            optimizer.zero_grad()
+            outputs = model(inputs)
+            loss = criterion(outputs, targets)
+            loss.backward()
+            optimizer.step()
+
+            train_loss += loss.item()
+            _, predicted = outputs.max(1)
+            total += targets.size(0)
+            correct += predicted.eq(targets).sum().item()
+
+            if batch_idx % 100 == 0:
+                print(f'Epoch: {epoch+1}/{epochs} | Batch: {batch_idx}/{len(train_loader)} | '
+                      f'Loss: {train_loss/(batch_idx+1):.3f} | Acc: {100.*correct/total:.2f}%')
+
+        scheduler.step()
+
+        # Test
+        model.eval()
+        test_loss = 0
+        correct = 0
+        total = 0
+        with torch.no_grad():
+            for inputs, targets in test_loader:
+                inputs, targets = inputs.to(device), targets.to(device)
+                outputs = model(inputs)
+                loss = criterion(outputs, targets)
+
+                test_loss += loss.item()
+                _, predicted = outputs.max(1)
+                total += targets.size(0)
+                correct += predicted.eq(targets).sum().item()
+
+        print(f'Epoch {epoch+1}: Test Loss: {test_loss/len(test_loader):.3f} | '
+              f'Test Acc: {100.*correct/total:.2f}%\n')
+
+    return model
+
+
+def create_quantization_constraints():
+    """Create model constraints for quantization."""
+    # Default tensor constraint: 8-bit symmetric quantization with power-of-2 scales
+    default_constraint = TensorConstraint(
+        symmetric=True,
+        power_of_2=True,
+        datatype="int8",
+        quant_bits=8
+    )
+
+    # Create model constraint
+    model_constraint = ModelConstraint(default_tensor_constraint=default_constraint)
+
+    # Add Conv node constraints
+    conv_constraint = ConvNodeConstraint(node_type="Conv2d", min_shift=0, max_shift=16)
+    model_constraint.add_node_type_constraint("Conv2d", conv_constraint)
+
+    # Add constraint for addition nodes (residual connections)
+    add_constraint = AddNodeConstraint(node_type="Add", max_scale_diff=1.0)
+    model_constraint.add_node_type_constraint("Add", add_constraint)
+
+    return model_constraint
+
+
+def eval_function(model, dataloader, device):
+    """Evaluation function for QAT."""
+    criterion = nn.CrossEntropyLoss()
+    metrics = evaluate_quantized_model(model, dataloader, criterion, device)
+    return metrics
+
+
+def main(args):
+    # Set device
+    device = torch.device('cuda' if torch.cuda.is_available() and args.use_cuda else 'cpu')
+    print(f"Using device: {device}")
+
+    # Get dataloaders
+    train_loader, test_loader = get_dataloaders(args.batch_size, args.data_dir)
+
+    # Create model
+    model = ResNet18(num_classes=10)
+
+    # Train float model
+    if args.train_float:
+        print("\n=== Training Float Model ===")
+        model = train_float_model(model, train_loader, test_loader,
+                                 epochs=args.float_epochs, device=device, lr=args.lr)
+
+        # Save float model
+        torch.save(model.state_dict(), os.path.join(args.output_dir, 'resnet18_mnist_float.pth'))
+        print(f"Float model saved to {args.output_dir}/resnet18_mnist_float.pth")
+
+    # Load pretrained float model if available
+    elif os.path.exists(os.path.join(args.output_dir, 'resnet18_mnist_float.pth')):
+        print("Loading pretrained float model...")
+        model.load_state_dict(torch.load(os.path.join(args.output_dir, 'resnet18_mnist_float.pth')))
+        model.to(device)
+
+    # Evaluate float model
+    print("\n=== Evaluating Float Model ===")
+    criterion = nn.CrossEntropyLoss()
+    float_metrics = evaluate_quantized_model(model, test_loader, criterion, device)
+    print(f"Float Model - Loss: {float_metrics['loss']:.4f}, Accuracy: {float_metrics['accuracy']*100:.2f}%")
+
+    # Create quantization constraints
+    print("\n=== Setting up Quantization ===")
+    model_constraint = create_quantization_constraints()
+
+    # Calibrate model
+    print("\n=== Calibrating Model ===")
+    qat_engine = calibrate_model(
+        model,
+        model_constraint,
+        train_loader,
+        num_batches=args.calib_batches,
+        device=device
+    )
+    print("Calibration complete!")
+
+    # Print quantization parameters
+    quant_params = qat_engine.get_quantization_params()
+    print(f"\nQuantization parameters for {len(quant_params)} tensors:")
+    for name, params in list(quant_params.items())[:5]:  # Print first 5
+        print(f"  {name}: scale={params['scale']:.6f}, zero_point={params['zero_point']:.2f}")
+    print("  ...")
+
+    # Perform QAT
+    if args.qat_epochs > 0:
+        print(f"\n=== Performing QAT ({args.qat_epochs} epochs) ===")
+        optimizer = optim.SGD(qat_engine.model.parameters(), lr=args.qat_lr,
+                            momentum=0.9, weight_decay=5e-4)
+
+        history = qat_train(
+            qat_engine,
+            train_loader,
+            criterion,
+            optimizer,
+            num_epochs=args.qat_epochs,
+            device=device,
+            eval_fn=eval_function,
+            val_loader=test_loader
+        )
+
+        print("\nQAT Training complete!")
+
+    # Evaluate quantized model
+    print("\n=== Evaluating Quantized Model ===")
+    quant_metrics = evaluate_quantized_model(qat_engine.model, test_loader, criterion, device)
+    print(f"Quantized Model - Loss: {quant_metrics['loss']:.4f}, "
+          f"Accuracy: {quant_metrics['accuracy']*100:.2f}%")
+
+    # Compare results
+    print("\n=== Comparison ===")
+    print(f"Float Model Accuracy:     {float_metrics['accuracy']*100:.2f}%")
+    print(f"Quantized Model Accuracy: {quant_metrics['accuracy']*100:.2f}%")
+    print(f"Accuracy Drop:            {(float_metrics['accuracy'] - quant_metrics['accuracy'])*100:.2f}%")
+
+    # Save quantized model
+    torch.save(qat_engine.model.state_dict(),
+              os.path.join(args.output_dir, 'resnet18_mnist_quantized.pth'))
+    print(f"\nQuantized model saved to {args.output_dir}/resnet18_mnist_quantized.pth")
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='ResNet18 MNIST Quantization Example')
+    parser.add_argument('--data-dir', type=str, default='./data', help='MNIST data directory')
+    parser.add_argument('--output-dir', type=str, default='./outputs', help='Output directory')
+    parser.add_argument('--batch-size', type=int, default=128, help='Batch size')
+    parser.add_argument('--train-float', action='store_true', help='Train float model from scratch')
+    parser.add_argument('--float-epochs', type=int, default=10, help='Float model training epochs')
+    parser.add_argument('--lr', type=float, default=0.01, help='Learning rate for float training')
+    parser.add_argument('--calib-batches', type=int, default=10, help='Calibration batches')
+    parser.add_argument('--qat-epochs', type=int, default=5, help='QAT epochs')
+    parser.add_argument('--qat-lr', type=float, default=0.001, help='QAT learning rate')
+    parser.add_argument('--use-cuda', action='store_true', help='Use CUDA if available')
+
+    args = parser.parse_args()
+
+    # Create output directory
+    os.makedirs(args.output_dir, exist_ok=True)
+
+    main(args)
