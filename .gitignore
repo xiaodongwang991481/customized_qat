@@ -5,6 +5,9 @@ __pycache__/
 
 # C extensions
 *.so
+customized_qat/*.c
+customized_qat/*.cpp
+customized_qat/*.so
 
 # Distribution / packaging
 .Python
@@ -143,6 +146,10 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+# Local virtual environment artifacts
+bin/
+include/
+pyvenv.cfg
 
 # Spyder project settings
 .spyderproject
