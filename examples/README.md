@@ -104,6 +104,30 @@ python resnet18_mnist.py \
     --qat-lr 0.0001
 ```
 
+#### Export to ONNX
+
+Export the quantized model to ONNX format for deployment:
+
+```bash
+# Run QAT and export to ONNX
+python resnet18_mnist.py --quick-demo --export-onnx
+```
+
+This will create `outputs/resnet18_mnist_quantized.onnx` with:
+- ONNX opset version 13
+- Dynamic batch size support
+- Quantization operations preserved
+- Input shape: [batch_size, 1, 28, 28]
+- Output shape: [batch_size, 10]
+
+The exported ONNX model can be deployed to:
+- **ONNX Runtime** for efficient inference
+- **TensorRT** for NVIDIA GPU acceleration
+- **OpenVINO** for Intel hardware optimization
+- **Mobile frameworks** (CoreML, NNAPI, etc.)
+
+**Note:** The ONNX export includes the fake quantization operations. For true integer-only inference, you may need additional quantization-aware conversion tools specific to your deployment target.
+
 ### Command-Line Options
 
 ```
@@ -127,6 +151,9 @@ Speed Control:
 --max-train-batches Max batches per training epoch (default: None = full epoch)
 --max-eval-batches  Max batches for evaluation (default: None = full dataset)
 --quick-demo        Quick demo mode (sets the above automatically)
+
+Export:
+--export-onnx       Export quantized model to ONNX format
 
 Hardware:
 --use-cuda          Use CUDA if available
@@ -200,9 +227,20 @@ SAVING RESULTS
 ✓ Quantization params: ./outputs/quantization_params.pth
 
 ======================================================================
+EXPORTING TO ONNX
+======================================================================
+✓ ONNX model exported: ./outputs/resnet18_mnist_quantized.onnx
+✓ ONNX model verified successfully
+  - Input shape: torch.Size([1, 1, 28, 28])
+  - Opset version: 13
+  - Dynamic batch size: enabled
+
+======================================================================
 DONE!
 ======================================================================
 ```
+
+**Note:** The ONNX export section only appears when using `--export-onnx` flag.
 
 ## Interactive Jupyter Notebook
 

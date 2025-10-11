@@ -18,6 +18,7 @@ from torch.utils.data import DataLoader
 from torchvision import datasets, transforms
 import argparse
 import os
+import math
 
 # Import customized_qat
 import sys
@@ -294,8 +295,23 @@ def main(args):
     print(f"\nCalibrated {len(quant_params)} tensors")
     print("\nSample quantization parameters:")
     for name, params in list(quant_params.items())[:5]:
+        scale = params['scale']
+        zero_point = params['zero_point']
+
+        # Format scale as 2^n if it's power of 2
+        if default_constraint.power_of_2 and scale > 0:
+            log2_scale = math.log2(scale)
+            # Check if it's actually a power of 2 (within floating point precision)
+            if abs(log2_scale - round(log2_scale)) < 1e-6:
+                n = int(round(log2_scale))
+                scale_str = f"2^{n} ({scale:.6f})"
+            else:
+                scale_str = f"{scale:.6f}"
+        else:
+            scale_str = f"{scale:.6f}"
+
         print(f"  {name}:")
-        print(f"    scale={params['scale']:.6f}, zero_point={params['zero_point']:.2f}")
+        print(f"    scale={scale_str}, zero_point={zero_point:.2f}")
     print("  ...")
 
     # =================================================================
@@ -424,6 +440,228 @@ def main(args):
               os.path.join(args.output_dir, 'quantization_params.pth'))
     print(f"✓ Quantization params: {args.output_dir}/quantization_params.pth")
 
+    # =================================================================
+    # Export to ONNX
+    # =================================================================
+    if args.export_onnx:
+        print("\n" + "="*70)
+        print("EXPORTING TO ONNX")
+        print("="*70)
+
+        try:
+            import onnx
+            import numpy as np
+
+            # Prepare dummy input for ONNX export
+            dummy_input = torch.randn(1, 1, 28, 28).to(device)
+
+            # First export to regular ONNX (float model)
+            onnx_float_path = os.path.join(args.output_dir, 'resnet18_mnist_float.onnx')
+            onnx_path = os.path.join(args.output_dir, 'resnet18_mnist_quantized.onnx')
+
+            # Set model to eval mode for export
+            qat_engine.model.eval()
+
+            # Export the float model to ONNX first
+            print("  Exporting float model to ONNX...")
+            torch.onnx.export(
+                qat_engine.model,
+                dummy_input,
+                onnx_float_path,
+                export_params=True,
+                opset_version=13,
+                do_constant_folding=True,
+                input_names=['input'],
+                output_names=['output'],
+                dynamic_axes={
+                    'input': {0: 'batch_size'},
+                    'output': {0: 'batch_size'}
+                }
+            )
+            print(f"✓ Float ONNX model exported: {onnx_float_path}")
+
+            # Now convert to quantized ONNX with explicit Quant/Dequant nodes
+            print("  Converting to quantized ONNX with Q/DQ nodes...")
+
+            # Load the float ONNX model
+            onnx_model = onnx.load(onnx_float_path)
+
+            # Get quantization parameters from the QAT engine
+            quant_params = qat_engine.get_quantization_params()
+
+            # Insert QuantizeLinear/DequantizeLinear nodes
+            # Strategy: Keep tensors quantized between ops, only DQ before op, Q after op
+            # Pattern: Tensor_Q -> DQ -> Op (float) -> Q -> Tensor_Q
+            from onnx import helper, TensorProto
+
+            graph = onnx_model.graph
+            new_initializers = []
+
+            # Helper function to get quantization params for a tensor
+            def get_quant_params_for_tensor(tensor_name):
+                if tensor_name in quant_params:
+                    params = quant_params[tensor_name]
+                    scale = params['scale']
+                    zero_point = params['zero_point']
+                else:
+                    # Default activation quantization (symmetric int8)
+                    scale = 1.0 / 127.0
+                    zero_point = 0
+                return scale, zero_point
+
+            # Process nodes and insert Q/DQ
+            # The goal: Input_Q → [DQ → Op → Q] → [DQ → Op → Q] → ... → Output
+            new_nodes = []
+            initializer_names = {init.name for init in graph.initializer}
+
+            # Map original tensor names to their quantized versions
+            # tensor_name_original -> (quantized_tensor_name, scale, zp)
+            quantized_map = {}
+            input_name = graph.input[0].name
+
+            # Quantize model input once
+            input_scale, input_zp = get_quant_params_for_tensor(input_name)
+
+            scale_name = f"{input_name}_scale"
+            zp_name = f"{input_name}_zp"
+            scale_init = helper.make_tensor(
+                name=scale_name,
+                data_type=TensorProto.FLOAT,
+                dims=[],
+                vals=[float(input_scale)]
+            )
+            zp_init = helper.make_tensor(
+                name=zp_name,
+                data_type=TensorProto.INT8,
+                dims=[],
+                vals=[int(input_zp)]
+            )
+            new_initializers.extend([scale_init, zp_init])
+
+            # Quantize input: input_float → Q → input_quantized
+            q_input = f"{input_name}_quantized"
+            q_node = helper.make_node(
+                'QuantizeLinear',
+                inputs=[input_name, scale_name, zp_name],
+                outputs=[q_input],
+                name="QuantizeLinear_input"
+            )
+            new_nodes.append(q_node)
+            quantized_map[input_name] = (q_input, scale_name, zp_name)
+
+            # Process each node
+            for idx, node in enumerate(graph.node):
+                # For each input, check if it's quantized and needs DQ
+                dequantized_inputs = []
+
+                for inp_idx, inp in enumerate(node.input):
+                    if inp in initializer_names:
+                        # Weight/initializer - use as-is
+                        dequantized_inputs.append(inp)
+                    elif inp in quantized_map:
+                        # This tensor has a quantized version - dequantize it
+                        q_tensor, scale_n, zp_n = quantized_map[inp]
+                        dq_out = f"{inp}_dequantized_{idx}_{inp_idx}"
+
+                        dq_node = helper.make_node(
+                            'DequantizeLinear',
+                            inputs=[q_tensor, scale_n, zp_n],  # Use the quantized tensor
+                            outputs=[dq_out],
+                            name=f"DequantizeLinear_{node.name}_{inp_idx}"
+                        )
+                        new_nodes.append(dq_node)
+                        dequantized_inputs.append(dq_out)  # Op will use this dequantized tensor
+                    else:
+                        # Not quantized, use as-is (shouldn't happen for activations)
+                        dequantized_inputs.append(inp)
+
+                # Create the operation node (operates on float)
+                new_node = helper.make_node(
+                    node.op_type,
+                    inputs=dequantized_inputs,
+                    outputs=list(node.output),
+                    name=node.name
+                )
+                new_node.attribute.extend(node.attribute)
+                new_nodes.append(new_node)
+
+                # Quantize each output (except final model output)
+                for out_tensor in node.output:
+                    if out_tensor == graph.output[0].name:
+                        # Don't quantize final output
+                        continue
+
+                    out_scale, out_zp = get_quant_params_for_tensor(out_tensor)
+
+                    # Create scale/zp initializers
+                    scale_name = f"{out_tensor}_scale"
+                    zp_name = f"{out_tensor}_zp"
+
+                    scale_init = helper.make_tensor(
+                        name=scale_name,
+                        data_type=TensorProto.FLOAT,
+                        dims=[],
+                        vals=[float(out_scale)]
+                    )
+                    zp_init = helper.make_tensor(
+                        name=zp_name,
+                        data_type=TensorProto.INT8,
+                        dims=[],
+                        vals=[int(out_zp)]
+                    )
+                    new_initializers.extend([scale_init, zp_init])
+
+                    # Quantize output: output_float → Q → output_quantized
+                    q_out = f"{out_tensor}_quantized"
+                    q_node = helper.make_node(
+                        'QuantizeLinear',
+                        inputs=[out_tensor, scale_name, zp_name],
+                        outputs=[q_out],
+                        name=f"QuantizeLinear_{idx}"
+                    )
+                    new_nodes.append(q_node)
+
+                    # Store mapping: original_name → (quantized_name, scale, zp)
+                    quantized_map[out_tensor] = (q_out, scale_name, zp_name)
+
+            # Clear and rebuild
+            del graph.node[:]
+            graph.node.extend(new_nodes)
+            graph.initializer.extend(new_initializers)
+
+            # Save the quantized ONNX model
+            onnx.save(onnx_model, onnx_path)
+            print(f"✓ Quantized ONNX model exported: {onnx_path}")
+
+            # Verify the ONNX model
+            onnx.checker.check_model(onnx_model)
+            print(f"✓ ONNX model verified successfully")
+
+            # Count Q/DQ nodes
+            quant_nodes = sum(1 for node in graph.node if node.op_type == 'QuantizeLinear')
+            dequant_nodes = sum(1 for node in graph.node if node.op_type == 'DequantizeLinear')
+
+            # Print ONNX model info
+            print(f"  - Input shape: {dummy_input.shape}")
+            print(f"  - Opset version: 13")
+            print(f"  - Dynamic batch size: enabled")
+            print(f"  - QuantizeLinear nodes: {quant_nodes}")
+            print(f"  - DequantizeLinear nodes: {dequant_nodes}")
+            print(f"  - Total nodes: {len(graph.node)}")
+
+            # Show first few nodes to verify connectivity
+            print(f"\n  First 5 nodes in graph:")
+            for i, node in enumerate(list(graph.node)[:5]):
+                print(f"    {i}: {node.op_type} | inputs: {list(node.input)[:2]}... → outputs: {list(node.output)}")
+
+        except ImportError as e:
+            print(f"⚠ ONNX not installed or missing dependencies: {e}")
+            print("  Install with: pip install onnx")
+        except Exception as e:
+            print(f"⚠ ONNX export failed: {e}")
+            import traceback
+            traceback.print_exc()
+
     print("\n" + "="*70)
     print("DONE!")
     print("="*70)
@@ -442,13 +680,13 @@ if __name__ == '__main__':
                        help='Batch size for training and evaluation')
     parser.add_argument('--train-float', action='store_true',
                        help='Train float model from scratch')
-    parser.add_argument('--float-epochs', type=int, default=10,
+    parser.add_argument('--float-epochs', type=int, default=2,
                        help='Number of epochs for float model training')
     parser.add_argument('--lr', type=float, default=0.01,
                        help='Learning rate for float model training')
-    parser.add_argument('--calib-batches', type=int, default=10,
+    parser.add_argument('--calib-batches', type=int, default=1,
                        help='Number of batches for calibration')
-    parser.add_argument('--qat-epochs', type=int, default=0,
+    parser.add_argument('--qat-epochs', type=int, default=2,
                        help='Number of QAT training epochs (0 = skip QAT)')
     parser.add_argument('--qat-lr', type=float, default=0.001,
                        help='Learning rate for QAT training')
@@ -458,6 +696,8 @@ if __name__ == '__main__':
                        help='Max batches for evaluation (None = full dataset)')
     parser.add_argument('--quick-demo', action='store_true',
                        help='Quick demo mode: --max-train-batches=100 --max-eval-batches=20 --qat-epochs=2')
+    parser.add_argument('--export-onnx', action='store_true',
+                       help='Export quantized model to ONNX format')
     parser.add_argument('--use-cuda', action='store_true',
                        help='Use CUDA if available')
 

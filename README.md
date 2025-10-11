@@ -27,12 +27,14 @@ A flexible and powerful PyTorch library for Quantization Aware Training (QAT) wi
   - Calibration for initial quantization parameters
   - QAT training with constraint enforcement
   - Model evaluation and comparison
+  - ONNX export for deployment
 
 - **Production Ready**:
   - Pure Python and optional C++ extension builds
   - Comprehensive test suite
   - Docker support for reproducible environments
   - Interactive Jupyter notebook examples
+  - ONNX export for inference deployment
 
 ## Installation
 
@@ -186,6 +188,9 @@ model_constraint.add_node_constraint(custom_constraint)
 ### ResNet18 on MNIST
 
 ```bash
+# Quick demo (recommended first time)
+python examples/resnet18_mnist.py --quick-demo
+
 # Train float model and perform QAT
 python examples/resnet18_mnist.py \
     --train-float \
@@ -193,10 +198,11 @@ python examples/resnet18_mnist.py \
     --qat-epochs 5 \
     --use-cuda
 
-# Use pretrained float model
+# QAT with ONNX export
 python examples/resnet18_mnist.py \
     --qat-epochs 5 \
     --calib-batches 20 \
+    --export-onnx \
     --use-cuda
 ```
 
